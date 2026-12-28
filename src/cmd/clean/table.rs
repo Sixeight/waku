@@ -12,13 +12,28 @@ pub(super) struct TableLayout {
     show_details: bool,
 }
 
+fn sanitize_display(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch == '\t' {
+                ' '
+            } else if ch.is_control() {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 pub(super) fn display_name(path: &str, branch: Option<&str>) -> String {
-    branch.map(|b| b.to_string()).unwrap_or_else(|| {
+    let raw = branch.map(|b| b.to_string()).unwrap_or_else(|| {
         std::path::Path::new(path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string())
-    })
+    });
+    sanitize_display(&raw)
 }
 
 pub(super) fn table_layout(
@@ -48,14 +63,16 @@ pub(super) fn table_layout(
             .commits
             .max(measure_text_width(&commit_status(path, branch, ann)));
         if let Some(commit) = ann.commits.get(path) {
-            layout.updated = layout.updated.max(measure_text_width(&commit.updated));
+            layout.updated = layout
+                .updated
+                .max(measure_text_width(&sanitize_display(&commit.updated)));
         }
     }
     let (fixed_width, subject_reserve) = if layout.show_details {
         let subject = ann
             .commits
             .values()
-            .map(|commit| measure_text_width(&commit.subject))
+            .map(|commit| measure_text_width(&sanitize_display(&commit.subject)))
             .max()
             .unwrap_or(1)
             .min(12)
@@ -175,15 +192,20 @@ pub(super) fn worktree_row(
     let (updated, subject) = ann
         .commits
         .get(path)
-        .map(|commit| (commit.updated.as_str(), commit.subject.as_str()))
-        .unwrap_or(("—", "—"));
+        .map(|commit| {
+            (
+                sanitize_display(&commit.updated),
+                sanitize_display(&commit.subject),
+            )
+        })
+        .unwrap_or_else(|| ("—".to_string(), "—".to_string()));
     let row = if layout.show_details {
         format!(
             "[{mark}]  {styled_name}{name_padding}  {}  {}  {}  {}  {subject}",
             padded(reason, layout.reason),
             padded(files, layout.files),
             padded(&commits, layout.commits),
-            padded(updated, layout.updated),
+            padded(&updated, layout.updated),
         )
     } else {
         format!(
@@ -308,5 +330,64 @@ mod tests {
         let narrow_row = strip_ansi_codes(&narrow_row);
         assert!(!narrow_row.contains(&branch), "{narrow_row}");
         assert!(narrow_row.contains('…'), "{narrow_row}");
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Table layout & row rendering must never panic, never emit terminal
+            /// control sequences from untrusted branch names or commit subjects,
+            /// and always stay within `row_width.max(1)` display columns.
+            #[test]
+            fn table_rendering_is_width_bounded_and_control_safe(
+                branch in prop::option::of("[a-zA-Z0-9/_ \\x00-\\x1f日-]{1,30}"),
+                subject in "[a-zA-Z0-9 _\\x00-\\x1f\\x7f日]{0,40}",
+                updated in "[a-z0-9 ]{1,16}",
+                row_width in prop_oneof![0usize..120, Just(usize::MAX)],
+                checked in any::<bool>(),
+            ) {
+                let path = "/tmp/wt/test-item".to_string();
+                let items = vec![(path.clone(), branch.clone())];
+                let commits = HashMap::from([(
+                    path.clone(),
+                    CommitInfo { updated, subject },
+                )]);
+                let annotations = WorktreeAnnotations {
+                    protected: &HashMap::new(),
+                    dirty: &HashSet::new(),
+                    unchanged: &HashSet::new(),
+                    gone: &HashSet::new(),
+                    commits: &commits,
+                    unique_commits: &HashMap::new(),
+                    force: false,
+                };
+                let layout = table_layout(&items, &annotations, row_width);
+                let header = table_header(&layout);
+                let row = worktree_row(&path, branch.as_deref(), &annotations, &layout, checked);
+                let plain_row = strip_ansi_codes(&row);
+
+                prop_assert!(
+                    !plain_row.chars().any(char::is_control),
+                    "control char leaked into table row: {:?}",
+                    plain_row
+                );
+                prop_assert!(
+                    measure_text_width(&header) <= layout.row_width,
+                    "header exceeded row_width {}: width={} header={:?}",
+                    layout.row_width,
+                    measure_text_width(&header),
+                    header
+                );
+                prop_assert!(
+                    measure_text_width(&plain_row) <= layout.row_width,
+                    "row exceeded row_width {}: width={} row={:?}",
+                    layout.row_width,
+                    measure_text_width(&plain_row),
+                    plain_row
+                );
+            }
+        }
     }
 }

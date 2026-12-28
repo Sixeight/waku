@@ -377,4 +377,51 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
     }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Mirrors `WakuFormal.ArtifactDirty`:
+            /// - Never panics on arbitrary bytes.
+            /// - Non-UTF-8 bytes always fail closed (dirty = true).
+            /// - Appending any entry to a dirty status keeps it dirty.
+            /// - Sibling prefixes (`foo-bar`) never match artifact `foo`.
+            #[test]
+            fn status_is_dirty_never_panics_and_fails_closed(
+                bytes in prop::collection::vec(any::<u8>(), 0..128)
+            ) {
+                let dirty = status_is_dirty(&bytes, |_| true);
+                if std::str::from_utf8(&bytes).is_err() {
+                    prop_assert!(dirty);
+                }
+            }
+
+            #[test]
+            fn status_is_dirty_monotonic_and_boundary_safe(
+                artifact in "[a-zA-Z0-9._-]{1,12}",
+                suffix in "[a-zA-Z0-9._-]{1,12}",
+                extra_path in "[a-zA-Z0-9._/-]{1,16}",
+            ) {
+                let prefix = format!("{artifact}/");
+                let is_art = |p: &str| p == artifact || p.starts_with(&prefix);
+
+                // Exact artifact and child under artifact are clean
+                let clean_exact = format!("?? {artifact}\0");
+                let clean_child = format!(" M {artifact}/{suffix}\0");
+                prop_assert!(!status_is_dirty(clean_exact.as_bytes(), is_art));
+                prop_assert!(!status_is_dirty(clean_child.as_bytes(), is_art));
+
+                // Sibling sharing a string prefix without `/` MUST be dirty
+                let sibling = format!("?? {artifact}-{suffix}\0");
+                prop_assert!(status_is_dirty(sibling.as_bytes(), is_art));
+
+                // Monotonicity: appending any record to dirty status stays dirty
+                let mut combined = sibling.into_bytes();
+                combined.extend_from_slice(format!("?? {extra_path}\0").as_bytes());
+                prop_assert!(status_is_dirty(&combined, is_art));
+            }
+        }
+    }
 }

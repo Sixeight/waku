@@ -273,15 +273,52 @@ pub fn remote_default_branch_ref(dir: &Path) -> Result<String> {
     )
 }
 
-/// Check if a branch's upstream tracking ref has been deleted (gone).
-/// Returns true only when the branch has a configured remote but the
-/// corresponding refs/remotes/origin/<branch> no longer exists.
-pub fn has_upstream_gone(dir: &Path, branch: &str) -> bool {
-    let remote = git_output_in(dir, &["config", &format!("branch.{branch}.remote")]);
-    match remote {
-        Ok(r) if !r.is_empty() => !remote_branch_exists(dir, branch),
-        _ => false,
+/// Resolve the expected upstream tracking ref from `(remote, merge)` config values.
+/// Mirrors `WakuFormal.CleanPolicy.expectedUpstreamRef`.
+pub fn expected_upstream_ref(
+    remote: Option<&str>,
+    merge: Option<&str>,
+    branch: &str,
+) -> Option<String> {
+    let remote = remote?.trim();
+    if remote.is_empty() {
+        return None;
     }
+    let merge = merge.map(str::trim).filter(|m| !m.is_empty());
+    if remote == "." {
+        let merge = merge?;
+        if merge.starts_with("refs/") {
+            Some(merge.to_string())
+        } else {
+            Some(format!("refs/heads/{merge}"))
+        }
+    } else {
+        match merge {
+            Some(m) => {
+                if let Some(name) = m.strip_prefix("refs/heads/") {
+                    Some(format!("refs/remotes/{remote}/{name}"))
+                } else if m.starts_with("refs/remotes/") {
+                    Some(m.to_string())
+                } else {
+                    Some(format!("refs/remotes/{remote}/{m}"))
+                }
+            }
+            None => Some(format!("refs/remotes/{remote}/{branch}")),
+        }
+    }
+}
+
+/// Check if a branch's upstream tracking ref has been deleted (gone).
+/// Returns true only when the branch has a configured upstream whose resolved
+/// tracking ref no longer exists.
+pub fn has_upstream_gone(dir: &Path, branch: &str) -> bool {
+    let remote = git_output_in(dir, &["config", &format!("branch.{branch}.remote")]).ok();
+    let merge = git_output_in(dir, &["config", &format!("branch.{branch}.merge")]).ok();
+    let Some(expected_ref) = expected_upstream_ref(remote.as_deref(), merge.as_deref(), branch)
+    else {
+        return false;
+    };
+    git_output_in(dir, &["rev-parse", "--verify", &expected_ref]).is_err()
 }
 
 /// Check if a branch has diverged from main's first-parent line.

@@ -90,7 +90,7 @@ pub fn run(dry_run: bool, yes: bool, force: bool) -> Result<()> {
         check_refs.push(u.clone());
     }
 
-    // Load all refs+trees and start first-parent walk in parallel with merge checks.
+    // Load all refs+trees and start first-parent walks across all check_refs in parallel with merge checks.
     let (
         ref_targets,
         first_parents,
@@ -101,7 +101,15 @@ pub fn run(dry_run: bool, yes: bool, force: bool) -> Result<()> {
         detached,
         candidates,
     ) = std::thread::scope(|s| -> Result<_> {
-        let first_parents_handle = s.spawn(|| git::first_parent_commits(&root, &main_branch));
+        let first_parents_refs = check_refs.clone();
+        let root_ref = &root;
+        let first_parents_handle = s.spawn(move || {
+            let mut all_first_parents = HashSet::new();
+            for reference in &first_parents_refs {
+                all_first_parents.extend(git::first_parent_commits(root_ref, reference));
+            }
+            all_first_parents
+        });
         let ref_targets = git::ref_targets(&root).ok();
 
         let mut target_commits = HashSet::new();
@@ -288,18 +296,14 @@ pub fn run(dry_run: bool, yes: bool, force: bool) -> Result<()> {
         .filter_map(|(path, branch)| branch.as_ref().map(|b| (path.clone(), b.clone())))
         .collect();
 
-    let branch_remotes: HashMap<_, _> = waku_config
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
     let gone_set: HashSet<String> = gone_candidates
         .iter()
         .filter(|(_, branch)| {
             if let Some(refs) = &ref_targets {
-                branch_remotes
-                    .get(format!("branch.{branch}.remote").as_str())
-                    .is_some_and(|remote| !remote.trim().is_empty())
-                    && !refs.contains_key(&format!("refs/remotes/origin/{branch}"))
+                let remote = waku_config.last(&format!("branch.{branch}.remote"));
+                let merge = waku_config.last(&format!("branch.{branch}.merge"));
+                git::expected_upstream_ref(remote, merge, branch)
+                    .is_some_and(|expected_ref| !refs.contains_key(&expected_ref))
             } else {
                 git::has_upstream_gone(&root, branch)
             }
@@ -531,6 +535,7 @@ pub fn run(dry_run: bool, yes: bool, force: bool) -> Result<()> {
                 });
             sp.finish_and_clear();
 
+            let expected_head = expected.and_then(|item| item.head.clone());
             match result {
                 Ok(staged) => {
                     if let Some(staged_dir) = staged {
@@ -554,7 +559,7 @@ pub fn run(dry_run: bool, yes: bool, force: bool) -> Result<()> {
                         }
                         staged_dirs.push(staged_dir);
                     }
-                    removed_worktrees.push((progress, branch));
+                    removed_worktrees.push((progress, branch, expected_head));
                 }
                 Err(e) => {
                     failed += 1;
@@ -569,9 +574,11 @@ pub fn run(dry_run: bool, yes: bool, force: bool) -> Result<()> {
             }
         }
 
-        let branches_to_delete: Vec<String> = removed_worktrees
+        let branches_to_delete: Vec<(String, Option<String>)> = removed_worktrees
             .iter()
-            .filter_map(|(_, branch)| branch.as_ref().cloned())
+            .filter_map(|(_, branch, expected_head)| {
+                branch.as_ref().map(|b| (b.clone(), expected_head.clone()))
+            })
             .collect();
         let failures = if branches_to_delete.is_empty() {
             HashMap::new()
@@ -594,7 +601,7 @@ pub fn run(dry_run: bool, yes: bool, force: bool) -> Result<()> {
     }
 
     let removed = removed_worktrees.len();
-    for (progress, branch) in removed_worktrees {
+    for (progress, branch, _) in removed_worktrees {
         if let Some(branch) = branch {
             if let Some(failure) = branch_failures.get(&branch) {
                 let (message, error) = match failure {
@@ -633,7 +640,7 @@ enum BranchDeleteFailure {
 
 fn delete_branches(
     root: &std::path::Path,
-    branches: &[String],
+    branches: &[(String, Option<String>)],
     initial_refs: Option<&HashMap<String, git::MergeTarget>>,
 ) -> HashMap<String, BranchDeleteFailure> {
     const BATCH_SIZE: usize = 128;
@@ -644,10 +651,29 @@ fn delete_branches(
         None
     };
     let initial_refs = initial_refs.or(fallback_initial_refs.as_ref());
+    let current_refs_before_delete = git::ref_oids(root).ok();
     let mut failures = HashMap::new();
     let mut pending = Vec::new();
-    for branch in branches {
+    for (branch, expected_head) in branches {
         let ref_name = format!("refs/heads/{branch}");
+        // Verify that the branch ref has not been updated to a different commit
+        // since the worktree was listed/removed (prevents TOCTOU commit loss).
+        if let (Some(expected_oid), Some(current_refs)) = (
+            expected_head.as_deref(),
+            current_refs_before_delete.as_ref(),
+        ) {
+            if let Some(current_oid) = current_refs.get(&ref_name) {
+                if current_oid != expected_oid {
+                    failures.insert(
+                        branch.clone(),
+                        BranchDeleteFailure::Failed(
+                            "branch moved since listing; kept to preserve new commits".to_string(),
+                        ),
+                    );
+                    continue;
+                }
+            }
+        }
         if initial_refs.is_some_and(|refs| !refs.contains_key(&ref_name)) {
             if let Err(error) = git::git_output_in(root, &["branch", "-D", "--", branch]) {
                 failures.insert(
@@ -879,5 +905,100 @@ mod tests {
         };
 
         assert!(initially_checked(path, Some("closed"), &annotations));
+    }
+
+    #[test]
+    fn delete_branches_keeps_branch_that_moved_after_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+            vec!["branch", "topic"],
+        ] {
+            git::git_in(root, &args).unwrap();
+        }
+        let snapshot_oid = git::git_output_in(root, &["rev-parse", "refs/heads/topic"]).unwrap();
+        let initial_refs = git::ref_targets(root).unwrap();
+
+        // Simulate another process advancing `topic` to a new commit before branch deletion.
+        git::git_in(root, &["checkout", "-q", "topic"]).unwrap();
+        git::git_in(root, &["commit", "-q", "--allow-empty", "-m", "new work"]).unwrap();
+        let new_oid = git::git_output_in(root, &["rev-parse", "HEAD"]).unwrap();
+        git::git_in(root, &["checkout", "-q", "main"]).unwrap();
+
+        let failures = delete_branches(
+            root,
+            &[("topic".to_string(), Some(snapshot_oid))],
+            Some(&initial_refs),
+        );
+        assert!(
+            failures.contains_key("topic"),
+            "moved branch should report a failure warning"
+        );
+        assert_eq!(
+            git::git_output_in(root, &["rev-parse", "refs/heads/topic"]).unwrap(),
+            new_oid,
+            "moved branch must not be deleted"
+        );
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Mirrors `WakuFormal.CleanPolicy` theorems across all boolean combinations.
+            #[test]
+            fn initially_checked_satisfies_formal_policy(
+                has_branch in any::<bool>(),
+                is_gone in any::<bool>(),
+                is_unchanged in any::<bool>(),
+                is_dirty in any::<bool>(),
+                is_protected in any::<bool>(),
+                unique in prop::option::of(0usize..10),
+                force in any::<bool>(),
+            ) {
+                let path = "/tmp/wt/test";
+                let dirty = if is_dirty { HashSet::from([path.to_string()]) } else { HashSet::new() };
+                let unchanged = if is_unchanged { HashSet::from([path.to_string()]) } else { HashSet::new() };
+                let gone = if is_gone { HashSet::from([path.to_string()]) } else { HashSet::new() };
+                let protected = if is_protected { HashMap::from([(path.to_string(), "active agent")]) } else { HashMap::new() };
+                let unique_commits = unique.map(|c| HashMap::from([(path.to_string(), c)])).unwrap_or_default();
+                let ann = WorktreeAnnotations {
+                    dirty: &dirty,
+                    unchanged: &unchanged,
+                    gone: &gone,
+                    commits: &HashMap::new(),
+                    unique_commits: &unique_commits,
+                    protected: &protected,
+                    force,
+                };
+                let branch = has_branch.then_some("topic");
+                let checked = initially_checked(path, branch, &ann);
+                let reason = worktree_reason(path, branch, &ann);
+
+                if is_protected {
+                    prop_assert!(!checked);
+                }
+                if is_dirty && !force {
+                    prop_assert!(!checked);
+                }
+                if is_unchanged {
+                    prop_assert!(!checked);
+                }
+                if reason != "merged" && unique != Some(0) {
+                    prop_assert!(!checked);
+                }
+                let expected = !is_protected
+                    && (!is_dirty || force)
+                    && !is_unchanged
+                    && (reason == "merged" || unique == Some(0));
+                prop_assert_eq!(checked, expected);
+            }
+        }
     }
 }

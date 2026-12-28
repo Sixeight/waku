@@ -123,6 +123,7 @@ pub fn tool_command(
 fn parse_command_line(command_line: &str) -> Result<(String, Vec<String>)> {
     let mut args = Vec::new();
     let mut current = String::new();
+    let mut in_token = false;
     let mut chars = command_line.chars().peekable();
     let mut quote = None;
 
@@ -139,19 +140,27 @@ fn parse_command_line(command_line: &str) -> Result<(String, Vec<String>)> {
                 _ => current.push(ch),
             },
             None => match ch {
-                '\'' | '"' => quote = Some(ch),
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
                 '\\' => {
                     let Some(next) = chars.next() else {
                         bail!("unterminated escape in command: {command_line}");
                     };
+                    in_token = true;
                     current.push(next);
                 }
                 ch if ch.is_whitespace() => {
-                    if !current.is_empty() {
+                    if in_token {
                         args.push(std::mem::take(&mut current));
+                        in_token = false;
                     }
                 }
-                _ => current.push(ch),
+                _ => {
+                    in_token = true;
+                    current.push(ch);
+                }
             },
         }
     }
@@ -160,13 +169,16 @@ fn parse_command_line(command_line: &str) -> Result<(String, Vec<String>)> {
         bail!("unterminated quote {active_quote} in command: {command_line}");
     }
 
-    if !current.is_empty() {
+    if in_token {
         args.push(current);
     }
 
     let Some((program, args)) = args.split_first() else {
         bail!("empty command is not allowed");
     };
+    if program.is_empty() {
+        bail!("empty command is not allowed");
+    }
 
     Ok((program.clone(), args.to_vec()))
 }
@@ -298,5 +310,47 @@ mod tests {
             spinner_pos > msg_pos,
             "{{spinner}} (dots) must appear after {{msg}} in template: {SPINNER_TEMPLATE}"
         );
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn shell_quote(arg: &str) -> String {
+            let mut out = String::from("\"");
+            for ch in arg.chars() {
+                if ch == '"' || ch == '\\' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+            out
+        }
+
+        proptest! {
+            /// Round-trip PBT: quoting arbitrary program + args (including empty args `""`,
+            /// whitespace, quotes, backslashes, unicode) and parsing with `parse_command_line`
+            /// must recover the exact `(program, args)`.
+            #[test]
+            fn parse_command_line_roundtrips_quoted_args(
+                program in "[^\\x00]{1,16}",
+                args in prop::collection::vec("[^\\x00]{0,16}", 0..6),
+            ) {
+                let mut cmd = shell_quote(&program);
+                for arg in &args {
+                    cmd.push(' ');
+                    cmd.push_str(&shell_quote(arg));
+                }
+                let (parsed_prog, parsed_args) = parse_command_line(&cmd).unwrap();
+                prop_assert_eq!(parsed_prog, program);
+                prop_assert_eq!(parsed_args, args);
+            }
+
+            #[test]
+            fn parse_command_line_never_panics(input in ".*") {
+                let _ = parse_command_line(&input);
+            }
+        }
     }
 }
