@@ -1,6 +1,6 @@
 PREFIX ?= $(HOME)/.local
 
-.PHONY: install uninstall
+.PHONY: install uninstall verify-formal
 
 install:
 	cargo build --release
@@ -9,3 +9,6 @@ install:
 
 uninstall:
 	rm -f $(PREFIX)/bin/git-waku
+
+verify-formal:
+	./scripts/verify-formal.sh

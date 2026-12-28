@@ -16,7 +16,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub const PATTERN: &'static str = r"^(waku\.|checkout\.workers$|branch\..*\.remote$)";
+    pub const PATTERN: &'static str = r"^(waku\.|checkout\.workers$|branch\..*\.(remote|merge)$)";
 
     pub fn load(dir: &Path) -> Result<Self> {
         if let Some(config) = Self::try_load_fast(dir) {
@@ -125,8 +125,7 @@ impl Config {
     }
 
     pub fn bool(&self, key: &str) -> bool {
-        self.last(key)
-            .is_some_and(|value| matches!(value, "true" | "yes" | "on" | "1"))
+        self.last(key).is_some_and(is_git_truthy)
     }
 
     pub fn first(&self, key: &str) -> Option<&str> {
@@ -197,19 +196,21 @@ fn parse_git_config_into(contents: &str, entries: &mut Vec<(String, String)>) ->
         if sec == "extensions" && key == "worktreeconfig" {
             return None;
         }
+        // Validate every value even in non-matching sections so malformed config
+        // files fall back to `git config` instead of silently succeeding.
+        let value = match raw_value {
+            Some(v) => parse_config_value(v)?,
+            None => String::new(),
+        };
         let matches_pattern = sec == "waku"
             || (sec == "checkout" && sub.is_none() && key == "workers")
-            || (sec == "branch" && sub.is_some() && key == "remote");
+            || (sec == "branch" && sub.is_some() && matches!(key.as_str(), "remote" | "merge"));
         if !matches_pattern {
             continue;
         }
         let full_key = match sub {
             Some(sub) => format!("{sec}.{sub}.{key}"),
             None => format!("{sec}.{key}"),
-        };
-        let value = match raw_value {
-            Some(v) => parse_config_value(v)?,
-            None => String::new(),
         };
         entries.push((full_key, value));
     }
@@ -460,6 +461,99 @@ mod tests {
                 parse_git_config_into(complex, &mut out).is_none(),
                 "expected fallback for: {complex:?}"
             );
+        }
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        fn cfg_line() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("[waku]\n".to_string()),
+                Just("[Waku \"Create\"]\n".to_string()),
+                Just("[waku \"link\"]\n".to_string()),
+                Just("[checkout]\n".to_string()),
+                Just("[branch \"feat/a\"]\n".to_string()),
+                Just("[core]\n".to_string()),
+                Just("[extensions]\n".to_string()),
+                Just("[include]\n".to_string()),
+                Just("\tpath = /tmp/other\n".to_string()),
+                Just("\tworktreeConfig = true\n".to_string()),
+                Just("\tworkers = 4\n".to_string()),
+                Just("\tworkers\n".to_string()),
+                Just("\tremote = origin\n".to_string()),
+                Just("\tmerge = refs/heads/main\n".to_string()),
+                Just("\tfetch = True\n".to_string()),
+                Just("\tfetch\n".to_string()),
+                Just("\tinclude = \"a # b\" # comment\n".to_string()),
+                Just("\tinclude = a   b   ; comment\n".to_string()),
+                Just("\tbad = \"unterminated\n".to_string()),
+                Just("\tcont = a \\\nb\n".to_string()),
+                Just("# comment line\n".to_string()),
+                Just("; semicolon comment\n".to_string()),
+                "[ \t]*[a-zA-Z][a-zA-Z0-9-]{0,6}[ \t]*=[ \t]*[a-zA-Z0-9._/\"\\\\#; -]{0,16}\n",
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            /// Differential PBT: whenever `parse_git_config_into` returns `Some(entries)`,
+            /// real `git config --file <tmp> -z --get-regexp Config::PATTERN` MUST succeed
+            /// and return the EXACT same key/value entries!
+            #[test]
+            fn fast_parser_matches_git_config_or_bails_out(
+                lines in prop::collection::vec(cfg_line(), 1..10)
+            ) {
+                let content = lines.concat();
+                let mut fast_entries = Vec::new();
+                let Some(()) = parse_git_config_into(&content, &mut fast_entries) else {
+                    return Ok(());
+                };
+
+                let tmp = TempDir::new().unwrap();
+                let path = tmp.path().join("gitconfig");
+                std::fs::write(&path, &content).unwrap();
+
+                let output = Command::new("git")
+                    .args(["config", "--file", path.to_str().unwrap(), "-z", "--get-regexp", Config::PATTERN])
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .output()
+                    .unwrap();
+
+                // If git rejected the file as a syntax error (exit != 0 and != 1),
+                // fast parser MUST NOT have accepted it!
+                prop_assert!(
+                    matches!(output.status.code(), Some(0 | 1)),
+                    "fast parser accepted invalid git config!\ncontent:\n{}\ngit stderr: {}",
+                    content,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+
+                let git_entries: Vec<(String, String)> = if output.status.code() == Some(0) {
+                    String::from_utf8_lossy(&output.stdout)
+                        .split('\0')
+                        .filter(|entry| !entry.is_empty())
+                        .map(|entry| {
+                            let (k, v) = entry.split_once('\n').unwrap_or((entry, ""));
+                            (k.to_string(), v.to_string())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                prop_assert_eq!(
+                    fast_entries,
+                    git_entries,
+                    "fast parser disagreed with git config!\ncontent:\n{}",
+                    content
+                );
+            }
         }
     }
 }

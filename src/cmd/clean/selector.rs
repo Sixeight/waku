@@ -253,4 +253,39 @@ mod tests {
         assert_eq!(compact.start, 100);
         assert_eq!(compact.line_count(), 1);
     }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Mirrors `WakuFormal.Viewport` theorems across arbitrary dimensions.
+            #[test]
+            fn viewport_invariants_hold(
+                terminal_rows in 0usize..200,
+                item_count in 0usize..200,
+                cursor_raw in 0usize..220,
+                previous_start in 0usize..220,
+            ) {
+                let cursor = cursor_raw.min(item_count);
+                let cap = viewport_capacity(terminal_rows);
+                let start = viewport_start(item_count, cursor, cap, previous_start);
+                let visible_end = (start + cap).min(item_count);
+                let line_count = if cap == 0 { 1 } else { visible_end - start + 3 };
+
+                prop_assert!(start <= item_count);
+                prop_assert!(line_count >= 1);
+                if cap > 0 {
+                    prop_assert!(start <= item_count.saturating_sub(cap));
+                    if cursor < item_count {
+                        prop_assert!(start <= cursor && cursor < visible_end);
+                        let line = cursor - start + 2;
+                        prop_assert!(line < line_count);
+                    } else {
+                        prop_assert_eq!(visible_end, item_count);
+                    }
+                }
+            }
+        }
+    }
 }

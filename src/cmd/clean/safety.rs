@@ -58,6 +58,12 @@ fn inspect_registered_worktree(
     root: &Path,
     wt_path: &Path,
 ) -> Option<(Option<String>, Option<String>)> {
+    if std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || root.join(".git/reftable").exists()
+    {
+        return None;
+    }
     let dot_git = wt_path.join(".git");
     let content = std::fs::read_to_string(&dot_git).ok()?;
     let gitdir_raw = content.strip_prefix("gitdir:")?.trim();

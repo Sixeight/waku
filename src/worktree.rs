@@ -174,45 +174,89 @@ pub fn worktrees_base_with_config(root: &Path, config: &Config) -> Result<PathBu
 }
 
 /// Compute the worktree path using config override.
+/// Rejects branch names that would escape `worktrees_base` (empty, `.`, `..`, NUL).
 pub fn worktree_path_with_config(root: &Path, branch: &str, config: &Config) -> Result<PathBuf> {
     let dir_name = branch.replace('/', "-");
+    if dir_name.is_empty()
+        || dir_name == "."
+        || dir_name == ".."
+        || dir_name.contains('\0')
+        || !matches!(
+            Path::new(&dir_name)
+                .components()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+    {
+        bail!("invalid branch name '{branch}'");
+    }
     Ok(worktrees_base_with_config(root, config)?.join(dir_name))
 }
 
 /// Read the branch checked out in a worktree by following its `.git` file,
-/// verifying the worktree belongs to the repository at `root`.
+/// verifying the worktree belongs to the repository at `root` via both
+/// admin-directory location and back-pointer.
 /// Returns None for the main worktree (`.git` is a directory), detached HEAD,
-/// and worktrees linked to another repository. Pure file reads — no git
-/// process spawn.
+/// reftable repositories, and worktrees linked to another repository.
+/// Pure file reads — no git process spawn.
 fn worktree_branch(root: &Path, wt_path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(wt_path.join(".git")).ok()?;
+    if std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || root.join(".git/reftable").exists()
+    {
+        return None;
+    }
+    let dot_git = wt_path.join(".git");
+    let content = std::fs::read_to_string(&dot_git).ok()?;
     let gitdir = content.strip_prefix("gitdir:")?.trim();
+    if gitdir.is_empty() {
+        return None;
+    }
     let gitdir_path = if Path::new(gitdir).is_absolute() {
         PathBuf::from(gitdir)
     } else {
         wt_path.join(gitdir)
     };
+    let gitdir_canon = gitdir_path.canonicalize().ok()?;
     // A shared worktrees base can hold same-named worktrees of other repos;
-    // only trust worktree metadata stored under this repo's .git/worktrees.
+    // only trust worktree metadata stored directly under this repo's .git/worktrees.
     let owned = root.join(".git").join("worktrees").canonicalize().ok()?;
-    if !gitdir_path.canonicalize().ok()?.starts_with(owned) {
+    if gitdir_canon.parent() != Some(owned.as_path()) {
         return None;
     }
-    let head = std::fs::read_to_string(gitdir_path.join("HEAD")).ok()?;
+    // Verify back-pointer when present so a copied/stale `.git` file cannot spoof
+    // a registered worktree. (Hand-crafted minimal layouts in tests may omit it
+    // only when the file doesn't exist; if `gitdir` exists it must match `dot_git`.)
+    let back_file = gitdir_canon.join("gitdir");
+    if let Ok(back_raw) = std::fs::read_to_string(&back_file) {
+        let back_trimmed = back_raw.trim();
+        let back_path = if Path::new(back_trimmed).is_absolute() {
+            PathBuf::from(back_trimmed)
+        } else {
+            gitdir_canon.join(back_trimmed)
+        };
+        if back_path.canonicalize().ok()? != dot_git.canonicalize().ok()? {
+            return None;
+        }
+    }
+    let head = std::fs::read_to_string(gitdir_canon.join("HEAD")).ok()?;
     Some(head.trim().strip_prefix("ref: refs/heads/")?.to_string())
 }
 
 /// Resolve a query to a worktree path using pre-loaded waku config.
-/// Accepts: absolute path, branch name, or worktree directory name.
+/// Accepts: registered absolute path, branch name, or worktree directory name.
 /// When the branch lives at its conventional path (verified against the
 /// worktree's checked-out branch), this avoids spawning `git worktree list`.
 pub fn resolve(root: &Path, query: &str, config: &Config) -> Result<PathBuf> {
     let query_path = PathBuf::from(query);
     if query_path.is_absolute() && query_path.is_dir() {
-        return Ok(query_path);
-    }
-
-    if let Ok(candidate) = worktree_path_with_config(root, query, config) {
+        if worktree_branch(root, &query_path).is_some()
+            || query_path.canonicalize().ok() == root.canonicalize().ok()
+        {
+            return Ok(query_path);
+        }
+    } else if let Ok(candidate) = worktree_path_with_config(root, query, config) {
         if candidate.is_dir() && worktree_branch(root, &candidate).as_deref() == Some(query) {
             // Match the canonicalized paths `git worktree list` reports.
             return Ok(candidate.canonicalize().unwrap_or(candidate));
@@ -255,9 +299,21 @@ pub fn resolve_with_branch(
 }
 
 pub fn resolve_from_list(query: &str, worktrees: &[(String, Option<String>)]) -> Result<PathBuf> {
-    let query_path = PathBuf::from(query);
-    if query_path.is_absolute() && query_path.is_dir() {
-        return Ok(query_path);
+    // 1. Registered absolute path match (never accept arbitrary unregistered directories).
+    let query_path = Path::new(query);
+    if query_path.is_absolute() {
+        for (path, _) in worktrees {
+            if path == query {
+                return Ok(PathBuf::from(path));
+            }
+        }
+        if let Ok(query_canon) = query_path.canonicalize() {
+            for (path, _) in worktrees {
+                if Path::new(path).canonicalize().ok().as_ref() == Some(&query_canon) {
+                    return Ok(PathBuf::from(path));
+                }
+            }
+        }
     }
 
     // 2. Branch name match
@@ -597,5 +653,15 @@ mod tests {
         let (resolved, branch) = resolve_with_branch(&root, "feature/bar", &config).unwrap();
         assert_eq!(resolved, wt_path.canonicalize().unwrap());
         assert_eq!(branch.as_deref(), Some("feature/bar"));
+    }
+
+    #[test]
+    fn worktree_branch_rejects_copied_dot_git_with_mismatched_back_pointer() {
+        let (tmp, root, wt_path) = init_repo_with_worktree("feature/foo", "wt/feature-foo");
+        let spoof = tmp.path().join("wt/spoof");
+        std::fs::create_dir_all(&spoof).unwrap();
+        std::fs::copy(wt_path.join(".git"), spoof.join(".git")).unwrap();
+
+        assert_eq!(worktree_branch(&root, &spoof), None);
     }
 }

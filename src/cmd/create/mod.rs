@@ -160,11 +160,7 @@ pub(super) fn run_with_config(
 
                 let staged_wti = match &wti_files {
                     Ok(files) if wti_mode == WorktreeIncludeMode::Copy && !files.is_empty() => {
-                        let names: Vec<&str> = files
-                            .iter()
-                            .map(|p| p.to_str().unwrap_or_default())
-                            .collect();
-                        Some(stage_copy_entries(root, stage_path, "w", &names, &[]))
+                        Some(stage_copy_entries(root, stage_path, "w", files, &[]))
                     }
                     _ => None,
                 };
@@ -379,7 +375,10 @@ fn is_origin_tracking_ref(reference: &str) -> bool {
 }
 
 fn resolve_remote_default_branch_ref(root: &Path) -> Result<String> {
-    if std::env::var_os("GIT_DIR").is_none() {
+    if std::env::var_os("GIT_DIR").is_none()
+        && std::env::var_os("GIT_COMMON_DIR").is_none()
+        && !root.join(".git/reftable").exists()
+    {
         let symref_path = root.join(".git/refs/remotes/origin/HEAD");
         if let Ok(contents) = fs::read_to_string(&symref_path) {
             if let Some(target) = contents.trim().strip_prefix("ref: refs/remotes/") {
@@ -396,7 +395,10 @@ fn resolve_remote_default_branch_ref(root: &Path) -> Result<String> {
 }
 
 fn ref_exists(root: &Path, reference: &str) -> bool {
-    if std::env::var_os("GIT_DIR").is_none() {
+    if std::env::var_os("GIT_DIR").is_none()
+        && std::env::var_os("GIT_COMMON_DIR").is_none()
+        && !root.join(".git/reftable").exists()
+    {
         let full_ref = reference
             .strip_prefix("origin/")
             .map(|name| format!("refs/remotes/origin/{name}"))
@@ -762,36 +764,42 @@ impl Drop for StagingDir {
 }
 
 struct StagedEntry {
-    name: String,
+    name: PathBuf,
     staged_path: PathBuf,
     result: Result<()>,
 }
 
-fn stage_copy_entries(
+fn stage_copy_entries<P: AsRef<Path>>(
     root: &Path,
     stage_dir: &Path,
     prefix: &str,
-    names: &[&str],
+    names: &[P],
     excludes: &[PathBuf],
 ) -> Vec<StagedEntry> {
-    let targets: Vec<CopyTarget<'_>> = if names.len() <= 64 {
+    let targets: Vec<CopyTarget> = if names.len() <= 64 {
         names
             .iter()
             .enumerate()
-            .map(|(idx, &name)| CopyTarget {
-                name,
-                src: root.join(name),
-                dst: stage_dir.join(format!("{prefix}-{idx}")),
+            .map(|(idx, name)| {
+                let rel = name.as_ref().to_path_buf();
+                CopyTarget {
+                    src: root.join(&rel),
+                    dst: stage_dir.join(format!("{prefix}-{idx}")),
+                    name: rel,
+                }
             })
             .collect()
     } else {
         let base = stage_dir.join(prefix);
         names
             .iter()
-            .map(|&name| CopyTarget {
-                name,
-                src: root.join(name),
-                dst: base.join(name),
+            .map(|name| {
+                let rel = name.as_ref().to_path_buf();
+                CopyTarget {
+                    src: root.join(&rel),
+                    dst: base.join(&rel),
+                    name: rel,
+                }
             })
             .collect()
     };
@@ -801,7 +809,7 @@ fn stage_copy_entries(
         .into_iter()
         .zip(results)
         .map(|(target, (_, result))| StagedEntry {
-            name: target.name.to_string(),
+            name: target.name,
             staged_path: target.dst,
             result,
         })
@@ -818,7 +826,7 @@ fn install_staged_entries(
     for entry in entries {
         let final_result = entry.result.and_then(|()| {
             let target = wt_path.join(&entry.name);
-            if remove_first {
+            if remove_first || target.exists() || target.is_symlink() {
                 remove_existing(&target)?;
             }
             // Excluded top-level entries succeed without producing a staged artifact.
@@ -839,13 +847,13 @@ fn install_staged_entries(
         if !quiet {
             match final_result {
                 Ok(()) => {
-                    eprintln!("  {} Copied {}", style("✔").green(), entry.name);
+                    eprintln!("  {} Copied {}", style("✔").green(), entry.name.display());
                 }
                 Err(e) => {
                     eprintln!(
                         "  {} Failed to copy {}: {}",
                         style("✘").red().bold(),
-                        entry.name,
+                        entry.name.display(),
                         e
                     );
                 }
@@ -868,12 +876,8 @@ fn apply_worktreeinclude(
 
     match mode {
         WorktreeIncludeMode::Copy => {
-            let names: Vec<&str> = files
-                .iter()
-                .map(|p| p.to_str().unwrap_or_default())
-                .collect();
             // waku.copy.exclude applies only to waku.copy.include, not .worktreeinclude
-            copy_entries_parallel(root, wt_path, &names, &[], remove_first, quiet);
+            copy_entries_parallel(root, wt_path, &files, &[], remove_first, quiet);
         }
         WorktreeIncludeMode::Link => {
             for rel in &files {
@@ -940,10 +944,10 @@ fn link_entry(source: &Path, target: &Path) -> Result<()> {
 }
 
 /// Copy multiple entries from `root` to `wt_path` in parallel.
-fn copy_entries_parallel(
+fn copy_entries_parallel<P: AsRef<Path>>(
     root: &Path,
     wt_path: &Path,
-    names: &[&str],
+    names: &[P],
     excludes: &[PathBuf],
     remove_first: bool,
     quiet: bool,
@@ -951,10 +955,19 @@ fn copy_entries_parallel(
     let sp = if quiet {
         None
     } else {
+        let display_names: Vec<String> = names
+            .iter()
+            .take(3)
+            .map(|n| n.as_ref().display().to_string())
+            .collect();
         let label = if names.len() <= 3 {
-            names.join(", ")
+            display_names.join(", ")
         } else {
-            format!("{} (+{} more)", names[..2].join(", "), names.len() - 2)
+            format!(
+                "{} (+{} more)",
+                display_names[..2].join(", "),
+                names.len() - 2
+            )
         };
         Some(spinner(format!("Copying {label}")))
     };
@@ -968,13 +981,13 @@ fn copy_entries_parallel(
         for (name, result) in &results {
             match result {
                 Ok(()) => {
-                    eprintln!("  {} Copied {}", style("✔").green(), name);
+                    eprintln!("  {} Copied {}", style("✔").green(), name.display());
                 }
                 Err(e) => {
                     eprintln!(
                         "  {} Failed to copy {}: {}",
                         style("✘").red().bold(),
-                        name,
+                        name.display(),
                         e
                     );
                 }

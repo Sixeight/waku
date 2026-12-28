@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::{config::Config, git};
 
@@ -441,8 +441,8 @@ fn parse_ignored_paths(output: &[u8]) -> Result<Vec<IgnoredPath>> {
         .collect())
 }
 
-pub(super) struct CopyTarget<'a> {
-    pub(super) name: &'a str,
+pub(super) struct CopyTarget {
+    pub(super) name: PathBuf,
     pub(super) src: PathBuf,
     pub(super) dst: PathBuf,
 }
@@ -459,28 +459,54 @@ enum CopyWork {
         src: PathBuf,
         dst: PathBuf,
         parent_ensured: bool,
+        symlink_ancestors: Vec<PathBuf>,
     },
 }
 
 struct WorkQueue {
     items: Vec<CopyWork>,
     in_flight: usize,
+    aborted: bool,
+}
+
+/// RAII guard mirroring `CopyWorkerPool.tla`: guarantees `in_flight` is always
+/// decremented and waiters are notified even if a worker thread panics,
+/// preventing deadlock on `Condvar::wait`.
+struct InFlightGuard<'a> {
+    queue: &'a (Mutex<WorkQueue>, Condvar),
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.queue;
+        let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if std::thread::panicking() {
+            state.aborted = true;
+            cvar.notify_all();
+        } else if state.items.is_empty() && state.in_flight == 0 {
+            cvar.notify_all();
+        }
+    }
 }
 
 /// Copy multiple entries from `root` to `wt_path` using a shared 4-worker pool.
-pub(super) fn copy_entries<'a>(
+pub(super) fn copy_entries<P: AsRef<Path>>(
     root: &Path,
     wt_path: &Path,
-    names: &[&'a str],
+    names: &[P],
     excludes: &[PathBuf],
     remove_first: bool,
-) -> Vec<(&'a str, Result<()>)> {
-    let targets: Vec<CopyTarget<'a>> = names
+) -> Vec<(PathBuf, Result<()>)> {
+    let targets: Vec<CopyTarget> = names
         .iter()
-        .map(|&name| CopyTarget {
-            name,
-            src: root.join(name),
-            dst: wt_path.join(name),
+        .map(|name| {
+            let rel = name.as_ref().to_path_buf();
+            CopyTarget {
+                src: root.join(&rel),
+                dst: wt_path.join(&rel),
+                name: rel,
+            }
         })
         .collect();
     copy_entries_to(&targets, excludes, remove_first)
@@ -489,11 +515,11 @@ pub(super) fn copy_entries<'a>(
 /// Copy explicit `(src -> dst)` targets using a shared 4-worker work-stealing pool.
 /// Subdirectories discovered at any depth are pushed onto the shared queue so skewed
 /// trees (e.g. `node_modules/.pnpm/`) keep all 4 workers busy.
-pub(super) fn copy_entries_to<'a>(
-    targets: &[CopyTarget<'a>],
+pub(super) fn copy_entries_to(
+    targets: &[CopyTarget],
     excludes: &[PathBuf],
     remove_first: bool,
-) -> Vec<(&'a str, Result<()>)> {
+) -> Vec<(PathBuf, Result<()>)> {
     if targets.is_empty() {
         return Vec::new();
     }
@@ -517,11 +543,17 @@ pub(super) fn copy_entries_to<'a>(
             }
             if target.src.is_dir() {
                 has_dir = true;
+                let symlink_ancestors = if target.src.is_symlink() {
+                    target.src.canonicalize().ok().into_iter().collect()
+                } else {
+                    Vec::new()
+                };
                 initial_work.push(CopyWork::Dir {
                     index,
                     src: target.src.clone(),
                     dst: target.dst.clone(),
                     parent_ensured: false,
+                    symlink_ancestors,
                 });
             } else {
                 let parent_ensured = target.dst.parent().is_none_or(|parent| {
@@ -571,6 +603,7 @@ pub(super) fn copy_entries_to<'a>(
                     Mutex::new(WorkQueue {
                         items: initial_work,
                         in_flight: 0,
+                        aborted: false,
                     }),
                     Condvar::new(),
                 );
@@ -595,7 +628,7 @@ pub(super) fn copy_entries_to<'a>(
         return targets
             .iter()
             .zip(results)
-            .map(|(target, res)| (target.name, res.unwrap_or(Ok(()))))
+            .map(|(target, res)| (target.name.clone(), res.unwrap_or(Ok(()))))
             .collect();
     }
 
@@ -629,7 +662,7 @@ pub(super) fn copy_entries_to<'a>(
                 .is_some_and(|set| target.dst.parent().is_none_or(|p| set.contains(p)));
             copy_file_with_parent(&target.src, &target.dst, parent_ready)
         };
-        (target.name, result)
+        (target.name.clone(), result)
     })
 }
 
@@ -646,6 +679,25 @@ fn copy_file_with_parent(src: &Path, dst: &Path, parent_ensured: bool) -> Result
     copy_file(src, dst)
 }
 
+fn check_symlink_cycle(
+    current_dir: &Path,
+    symlink_dir: &Path,
+    symlink_ancestors: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let target_canon = symlink_dir
+        .canonicalize()
+        .with_context(|| format!("failed to resolve symlink: {}", symlink_dir.display()))?;
+    let current_canon = current_dir
+        .canonicalize()
+        .with_context(|| format!("failed to resolve dir: {}", current_dir.display()))?;
+    if current_canon.starts_with(&target_canon) || symlink_ancestors.contains(&target_canon) {
+        bail!("symlink cycle detected: {}", symlink_dir.display());
+    }
+    let mut next_ancestors = symlink_ancestors.to_vec();
+    next_ancestors.push(target_canon);
+    Ok(next_ancestors)
+}
+
 fn copy_worker(
     queue: &(Mutex<WorkQueue>, Condvar),
     errors: &Mutex<Vec<(usize, anyhow::Error)>>,
@@ -654,8 +706,11 @@ fn copy_worker(
     let (lock, cvar) = queue;
     loop {
         let work = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
             loop {
+                if state.aborted {
+                    return;
+                }
                 if let Some(item) = state.items.pop() {
                     state.in_flight += 1;
                     break item;
@@ -663,9 +718,10 @@ fn copy_worker(
                 if state.in_flight == 0 {
                     return;
                 }
-                state = cvar.wait(state).unwrap();
+                state = cvar.wait(state).unwrap_or_else(|err| err.into_inner());
             }
         };
+        let _guard = InFlightGuard { queue };
 
         match work {
             CopyWork::File {
@@ -683,19 +739,20 @@ fn copy_worker(
                 src,
                 dst,
                 parent_ensured,
+                symlink_ancestors,
             } => {
-                if let Err(err) =
-                    process_directory_work(index, src, dst, parent_ensured, queue, excludes)
-                {
+                if let Err(err) = process_directory_work(
+                    index,
+                    src,
+                    dst,
+                    parent_ensured,
+                    symlink_ancestors,
+                    queue,
+                    excludes,
+                ) {
                     errors.lock().unwrap().push((index, err));
                 }
             }
-        }
-
-        let mut state = lock.lock().unwrap();
-        state.in_flight -= 1;
-        if state.items.is_empty() && state.in_flight == 0 {
-            cvar.notify_all();
         }
     }
 }
@@ -705,6 +762,7 @@ fn process_directory_work(
     mut src: PathBuf,
     mut dst: PathBuf,
     mut parent_ensured: bool,
+    mut symlink_ancestors: Vec<PathBuf>,
     queue: &(Mutex<WorkQueue>, Condvar),
     excludes: &[PathBuf],
 ) -> Result<()> {
@@ -730,8 +788,11 @@ fn process_directory_work(
             }
             let target = dst.join(entry.file_name());
             let file_type = entry.file_type()?;
-            if file_type.is_dir() || (file_type.is_symlink() && source.is_dir()) {
-                subdirs.push((source, target));
+            if file_type.is_dir() {
+                subdirs.push((source, target, symlink_ancestors.clone()));
+            } else if file_type.is_symlink() && source.is_dir() {
+                let next_ancestors = check_symlink_cycle(&src, &source, &symlink_ancestors)?;
+                subdirs.push((source, target, next_ancestors));
             } else {
                 files.push((source, target));
             }
@@ -746,13 +807,14 @@ fn process_directory_work(
         };
 
         if !subdirs.is_empty() {
-            let mut state = lock.lock().unwrap();
-            for (sub_src, sub_dst) in subdirs {
+            let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
+            for (sub_src, sub_dst, sub_ancestors) in subdirs {
                 state.items.push(CopyWork::Dir {
                     index,
                     src: sub_src,
                     dst: sub_dst,
                     parent_ensured: true,
+                    symlink_ancestors: sub_ancestors,
                 });
             }
             cvar.notify_all();
@@ -763,10 +825,11 @@ fn process_directory_work(
         }
 
         match inline_next {
-            Some((next_src, next_dst)) => {
+            Some((next_src, next_dst, next_ancestors)) => {
                 src = next_src;
                 dst = next_dst;
                 parent_ensured = true;
+                symlink_ancestors = next_ancestors;
             }
             None => return Ok(()),
         }
@@ -796,7 +859,7 @@ pub(super) fn copy_recursive(src: &Path, dst: &Path, excludes: &[PathBuf]) -> Re
 #[cfg(test)]
 pub(super) fn copy_recursive_parallel(src: &Path, dst: &Path, excludes: &[PathBuf]) -> Result<()> {
     let target = CopyTarget {
-        name: "",
+        name: PathBuf::new(),
         src: src.to_path_buf(),
         dst: dst.to_path_buf(),
     };
@@ -808,21 +871,36 @@ pub(super) fn copy_recursive_parallel(src: &Path, dst: &Path, excludes: &[PathBu
 }
 
 fn copy_directory(src: &Path, dst: &Path, excludes: &[PathBuf]) -> Result<()> {
+    let symlink_ancestors = if src.is_symlink() {
+        src.canonicalize().ok().into_iter().collect()
+    } else {
+        Vec::new()
+    };
     fs::create_dir_all(dst).with_context(|| format!("failed to create dir: {}", dst.display()))?;
-    copy_directory_contents(src, dst, excludes)
+    copy_directory_contents(src, dst, excludes, &symlink_ancestors)
 }
 
-fn copy_directory_child(src: &Path, dst: &Path, excludes: &[PathBuf]) -> Result<()> {
+fn copy_directory_child(
+    src: &Path,
+    dst: &Path,
+    excludes: &[PathBuf],
+    symlink_ancestors: &[PathBuf],
+) -> Result<()> {
     create_dir_if_missing(dst)
         .with_context(|| format!("failed to create dir: {}", dst.display()))?;
-    copy_directory_contents(src, dst, excludes)
+    copy_directory_contents(src, dst, excludes, symlink_ancestors)
 }
 
-fn copy_directory_contents(src: &Path, dst: &Path, excludes: &[PathBuf]) -> Result<()> {
+fn copy_directory_contents(
+    src: &Path,
+    dst: &Path,
+    excludes: &[PathBuf],
+    symlink_ancestors: &[PathBuf],
+) -> Result<()> {
     for entry in
         fs::read_dir(src).with_context(|| format!("failed to read dir: {}", src.display()))?
     {
-        copy_directory_entry(&entry?, dst, excludes)?;
+        copy_directory_entry(src, &entry?, dst, excludes, symlink_ancestors)?;
     }
     Ok(())
 }
@@ -835,15 +913,24 @@ fn create_dir_if_missing(path: &Path) -> io::Result<()> {
     }
 }
 
-fn copy_directory_entry(entry: &fs::DirEntry, dst: &Path, excludes: &[PathBuf]) -> Result<()> {
+fn copy_directory_entry(
+    current_dir: &Path,
+    entry: &fs::DirEntry,
+    dst: &Path,
+    excludes: &[PathBuf],
+    symlink_ancestors: &[PathBuf],
+) -> Result<()> {
     let source = entry.path();
     if excludes.iter().any(|ex| source.starts_with(ex)) {
         return Ok(());
     }
     let target = dst.join(entry.file_name());
     let file_type = entry.file_type()?;
-    if file_type.is_dir() || (file_type.is_symlink() && source.is_dir()) {
-        copy_directory_child(&source, &target, excludes)
+    if file_type.is_dir() {
+        copy_directory_child(&source, &target, excludes, symlink_ancestors)
+    } else if file_type.is_symlink() && source.is_dir() {
+        let next_ancestors = check_symlink_cycle(current_dir, &source, symlink_ancestors)?;
+        copy_directory_child(&source, &target, excludes, &next_ancestors)
     } else {
         copy_file(&source, &target)
     }
@@ -1185,5 +1272,151 @@ mod tests {
         assert_eq!(anchored_literal_patterns("node_modules/\n"), None);
         assert_eq!(anchored_literal_patterns("/.env\n!/.env\n"), None);
         assert_eq!(anchored_literal_patterns("apps/*/.env\n"), None);
+    }
+
+    #[test]
+    fn copy_rejects_direct_and_mutual_symlink_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let direct_src = tmp.path().join("direct-src");
+        fs::create_dir_all(direct_src.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&direct_src, direct_src.join("sub/loop")).unwrap();
+
+        let err_seq =
+            copy_recursive(&direct_src, &tmp.path().join("direct-dst-seq"), &[]).unwrap_err();
+        assert!(err_seq.to_string().contains("symlink cycle"), "{err_seq}");
+
+        let err_par = copy_recursive_parallel(&direct_src, &tmp.path().join("direct-dst-par"), &[])
+            .unwrap_err();
+        assert!(err_par.to_string().contains("symlink cycle"), "{err_par}");
+
+        // Mutual cycle: a/to_b -> b, b/to_a -> a
+        let mutual_src = tmp.path().join("mutual-src");
+        fs::create_dir_all(mutual_src.join("a")).unwrap();
+        fs::create_dir_all(mutual_src.join("b")).unwrap();
+        std::os::unix::fs::symlink(mutual_src.join("b"), mutual_src.join("a/to_b")).unwrap();
+        std::os::unix::fs::symlink(mutual_src.join("a"), mutual_src.join("b/to_a")).unwrap();
+
+        let err_mut =
+            copy_recursive_parallel(&mutual_src, &tmp.path().join("mutual-dst"), &[]).unwrap_err();
+        assert!(err_mut.to_string().contains("symlink cycle"), "{err_mut}");
+    }
+
+    #[test]
+    fn in_flight_guard_wakes_waiters_and_aborts_on_panic() {
+        let queue = (
+            Mutex::new(WorkQueue {
+                items: Vec::new(),
+                in_flight: 1,
+                aborted: false,
+            }),
+            Condvar::new(),
+        );
+
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let (lock, cvar) = &queue;
+                let mut state = lock.lock().unwrap();
+                while !state.aborted && state.in_flight > 0 {
+                    state = cvar.wait(state).unwrap();
+                }
+                state.aborted
+            });
+
+            let panicker = scope.spawn(|| {
+                let _guard = InFlightGuard { queue: &queue };
+                panic!("simulated worker panic");
+            });
+
+            assert!(panicker.join().is_err());
+            assert!(waiter.join().unwrap());
+            let state = queue.0.lock().unwrap();
+            assert_eq!(state.in_flight, 0);
+            assert!(state.aborted);
+        });
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// Random directory trees copied via `copy_entries_to` must match
+            /// every non-excluded file byte-for-byte and omit every excluded path.
+            #[test]
+            fn copy_entries_to_preserves_non_excluded_files_exactly(
+                files in prop::collection::btree_map(
+                    "[a-z]{1,4}(/[a-z]{1,4}){0,3}",
+                    prop::collection::vec(any::<u8>(), 0..32),
+                    1..16
+                ),
+                exclude_idx in prop::option::of(0usize..16),
+            ) {
+                let tmp = TempDir::new().unwrap();
+                let src = tmp.path().join("src");
+                let dst = tmp.path().join("dst");
+                fs::create_dir_all(&src).unwrap();
+
+                // Filter out paths that collide as both file and directory prefix.
+                let mut valid_files: Vec<(String, Vec<u8>)> = Vec::new();
+                for (rel, data) in files {
+                    let collides = valid_files.iter().any(|(existing, _)| {
+                        existing == &rel
+                            || existing.starts_with(&format!("{rel}/"))
+                            || rel.starts_with(&format!("{existing}/"))
+                    });
+                    if !collides {
+                        let p = src.join(&rel);
+                        fs::create_dir_all(p.parent().unwrap()).unwrap();
+                        fs::write(&p, &data).unwrap();
+                        valid_files.push((rel, data));
+                    }
+                }
+                if valid_files.is_empty() {
+                    return Ok(());
+                }
+
+                let excludes: Vec<PathBuf> = exclude_idx
+                    .and_then(|i| valid_files.get(i % valid_files.len()))
+                    .map(|(rel, _)| vec![src.join(rel)])
+                    .unwrap_or_default();
+
+                let target = CopyTarget {
+                    name: PathBuf::from("src"),
+                    src: src.clone(),
+                    dst: dst.clone(),
+                };
+                let results = copy_entries_to(&[target], &excludes, false);
+                prop_assert!(results[0].1.is_ok(), "copy failed: {:?}", results[0].1);
+
+                for (rel, data) in &valid_files {
+                    let src_path = src.join(rel);
+                    let dst_path = dst.join(rel);
+                    if excludes.iter().any(|ex| src_path.starts_with(ex)) {
+                        prop_assert!(!dst_path.exists(), "excluded file was copied: {rel}");
+                    } else {
+                        prop_assert!(dst_path.is_file(), "missing copied file: {rel}");
+                        prop_assert_eq!(fs::read(&dst_path).unwrap(), data.as_slice());
+                    }
+                }
+            }
+
+            #[test]
+            fn anchored_literal_patterns_never_returns_globs_negations_or_traversals(
+                input in "[a-zA-Z0-9._/!*?\\[\\]\\\\# \\r\\n-]{0,64}"
+            ) {
+                if let Some(paths) = anchored_literal_patterns(&input) {
+                    prop_assert!(paths.len() <= 64);
+                    for p in &paths {
+                        prop_assert!(!p.is_empty());
+                        prop_assert!(!p.starts_with('/'));
+                        prop_assert!(!p.ends_with('/'));
+                        prop_assert!(!p.contains(['*', '?', '[', ']', '\\']));
+                        prop_assert!(p.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != ".."));
+                    }
+                }
+            }
+        }
     }
 }

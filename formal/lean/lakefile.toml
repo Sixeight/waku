@@ -1,0 +1,6 @@
+name = "waku_formal"
+version = "0.1.0"
+defaultTargets = ["WakuFormal"]
+
+[[lean_lib]]
+name = "WakuFormal"

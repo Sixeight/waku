@@ -229,4 +229,52 @@ mod tests {
             vec![true; sources.len()]
         );
     }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn parse_results_roundtrips_arbitrary_records(
+                records in prop::collection::vec(
+                    (
+                        any::<bool>(), // clean (true) vs conflict (false)
+                        any::<bool>(), // matches target tree
+                        prop::collection::vec("[^\x00]{1,16}", 0..4), // conflict paths
+                    ),
+                    0..16
+                )
+            ) {
+                let target_tree = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                let other_tree = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+                let mut buf = Vec::new();
+                let mut expected = Vec::with_capacity(records.len());
+
+                for (clean, same_tree, conflicts) in &records {
+                    buf.extend_from_slice(if *clean { b"1\0" } else { b"0\0" });
+                    buf.extend_from_slice(if *same_tree { target_tree.as_bytes() } else { other_tree.as_bytes() });
+                    buf.push(0);
+                    if !*clean {
+                        for path in conflicts {
+                            buf.extend_from_slice(path.as_bytes());
+                            buf.push(0);
+                        }
+                    }
+                    buf.push(0); // record terminator (empty field)
+                    expected.push(*clean && *same_tree);
+                }
+                let parsed = parse_results(&buf, target_tree, records.len()).unwrap();
+                prop_assert_eq!(parsed, expected);
+            }
+
+            #[test]
+            fn parse_results_never_panics_on_arbitrary_bytes(
+                bytes in prop::collection::vec(any::<u8>(), 0..128),
+                count in 0usize..8,
+            ) {
+                let _ = parse_results(&bytes, "same", count);
+            }
+        }
+    }
 }
