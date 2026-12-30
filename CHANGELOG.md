@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.1](https://github.com/Sixeight/waku/compare/v0.1.0...v0.1.1) - 2026-12-30
+
+- Add PBT, TLA+, and Lean 4 formal verification and fix discovered bugs by @Sixeight in https://github.com/Sixeight/waku/pull/25
+- Improve deletion UX with karu features by @Sixeight in https://github.com/Sixeight/waku/pull/27
+
 ## [v0.1.0](https://github.com/Sixeight/waku/commits/v0.1.0) - 2026-11-22
 
 - Trim README and move clean and create details to docs and --help by @Sixeight in https://github.com/Sixeight/waku/pull/2
