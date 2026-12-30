@@ -19,18 +19,22 @@ Fetching:
 
 const CLEAN_HELP: &str = "\
 Selected by default:
-  Clean worktrees whose branch is merged, squash-merged, or has no unique
-  commits. --force also selects dirty ones. Unchanged branches stay unchecked.
+  Clean worktrees whose branch is merged, squash-merged, matches a merged or
+  closed PR, has only merge commits, is stale with no unpushed commits, or is
+  closed/detached with no unique commits. --force also selects dirty ones.
+  Unchanged branches and protected worktrees stay unchecked.
   --yes removes exactly the default selection.
 
 Protection:
   Worktrees used by a running AI agent (Claude Code, Codex, OpenCode, Gemini CLI,
-  aider, Grok CLI) cannot be selected, even with --force. Before each removal,
+  aider, Grok CLI) cannot be selected, even with --force. Branches matching
+  waku.clean.keep or with an open GitHub PR are also kept. Before each removal,
   clean checks for agents again, verifies that the branch and HEAD are
   unchanged, and, without --force, that a worktree listed as clean still is.
 
 Selector keys:
-  Space toggle   d diff   l unmerged commits   s status   Enter confirm   q quit";
+  ↑/↓ j/k move   G jump to run   / search   Space toggle
+  d diff         l log           s status   Enter confirm   Esc/q quit";
 
 #[derive(Parser)]
 #[command(name = "git-waku", version, about = "Git worktree runner")]
@@ -161,6 +165,10 @@ pub(crate) enum Command {
         #[arg(long)]
         dry_run: bool,
 
+        /// Print candidates and judgments as JSON without removing
+        #[arg(long, conflicts_with = "yes")]
+        json: bool,
+
         /// Skip confirmation prompt
         #[arg(short, long)]
         yes: bool,
@@ -168,6 +176,14 @@ pub(crate) enum Command {
         /// Force removal of worktrees with modified or untracked files
         #[arg(short, long)]
         force: bool,
+
+        /// Skip git fetch --prune
+        #[arg(long = "no-fetch")]
+        no_fetch: bool,
+
+        /// Include kept worktrees in the candidate list
+        #[arg(long)]
+        show_kept: bool,
     },
     /// Read and write git-waku configuration
     Config {
@@ -201,4 +217,6 @@ pub(crate) enum Command {
         #[arg(last = true)]
         hooks: Vec<String>,
     },
+    #[command(name = "__drain-trash", hide = true)]
+    DrainTrash,
 }

@@ -17,6 +17,7 @@ fn completions_support_all_shells_without_internal_commands() {
         assert!(completion.contains("create"), "{shell}");
         assert!(completion.contains("copy-from-base"), "{shell}");
         assert!(!completion.contains("__background"), "{shell}");
+        assert!(!completion.contains("__drain-trash"), "{shell}");
         assert!(completion.contains("version"), "{shell}");
     }
 }

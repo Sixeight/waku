@@ -120,6 +120,9 @@ cd "$(git waku path my-feature)"              # resolve by branch, dir name, or 
 ```sh
 git waku clean                # interactive selector
 git waku clean --dry-run
+git waku clean --json         # print judgments as JSON without removing
+git waku clean --no-fetch     # skip git fetch --prune
+git waku clean --show-kept    # include kept and protected worktrees
 git waku clean --yes          # remove default selection without prompting
 git waku clean --yes --force  # also remove dirty worktrees
 ```
@@ -130,16 +133,23 @@ Clean candidates ([✔] selected by default):
   ▸ [✔]  feat/auth     merged  clean         merged    2 hours ago     Add OAuth login
     [ ]  fix/typo      merged  active agent  merged    10 minutes ago  Fix README typo
     [ ]  wip/refactor  closed  dirty         1 unique  2 days ago      WIP: extract parser
-    1/3 · 1 selected · d diff / l log / s status
+    1/3 · 1 selected · / search · G run · d/l/s inspect
 ```
 
-- **Squash-merge aware** — detects both regular merges and squash merges via
-  `git merge-tree`.
+- **Squash-merge & PR aware** — detects regular merges, squash merges via
+  `git merge-tree`, merge-only branches, stale worktrees, and (when `gh` is
+  authenticated) GitHub pull request status (`open` PRs are protected, merged
+  and closed PRs are cleaned up).
 - **Active agent protection** — worktrees used by running Claude Code, Codex,
   OpenCode, Gemini CLI, aider, or Grok CLI processes cannot be selected, even
   with `--force`.
-- **Inspect before deleting** — press `d` for diff, `l` for unmerged commits,
+- **Inspect & filter before deleting** — press `/` to filter by name, `G` to
+  jump to the confirm row, `d` for colorized diff, `l` for unmerged commits,
   and `s` for status. State is re-verified right before each removal.
+- **Instant background deletion & recovery** — non-trivial worktree files are
+  deleted serially in the background so `clean` and `remove` return
+  immediately, and each deleted branch prints its short commit SHA for
+  `git branch <name> <sha>` recovery.
 
 See [docs/clean.md](docs/clean.md) or `git waku clean --help` for the full
 selection rules and safety checks.
@@ -182,6 +192,9 @@ All settings live in `git config`, and `git waku config` wraps it directly. See
 | `waku.hook.postcreate.background` | Run post-create hooks in the background (logs to `waku-post-create.log` in the worktree Git dir) |
 | `waku.create.fetch` | Fetch `origin` in the background when creating |
 | `waku.create.from-default-branch` | Create new branches from `origin`'s default branch by default |
+| `waku.clean.keep` | Wildcard pattern of branch names to protect from `clean` |
+| `waku.clean.staleDays` | Days of inactivity before unmerged worktrees become `stale` (default: `7`, `0` disables) |
+| `waku.clean.fetchMaxAge` | Reuse a recent fetch in `clean` (e.g. `5m`; disabled by default) |
 
 ```sh
 git waku config --add waku.link.include node_modules

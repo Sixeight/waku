@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
@@ -575,6 +575,290 @@ pub fn git_passthrough(args: &[String]) -> Result<i32> {
         .status()
         .with_context(|| format!("failed to execute: git {}", child_args.join(" ")))?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// Check whether HEAD points to an existing commit (false for an unborn branch).
+pub fn has_head_commit(dir: &Path) -> Result<bool> {
+    let error = match git_output_in(dir, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+        Ok(_) => return Ok(true),
+        Err(error) => error,
+    };
+    let Ok(branch) = git_output_in(dir, &["symbolic-ref", "--quiet", "HEAD"]) else {
+        return Err(error);
+    };
+    if !branch.starts_with("refs/heads/") {
+        return Err(error);
+    }
+    let output = Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", &branch])
+        .current_dir(dir)
+        .output()
+        .context("failed to check the current branch")?;
+    if output.status.code() == Some(1) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+pub fn git_common_dir(dir: &Path) -> Result<PathBuf> {
+    let raw = git_output_in(dir, &["rev-parse", "--git-common-dir"])?;
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(dir.join(path))
+    }
+}
+
+/// Parse a duration string like `300`, `60s`, `5m`, or `2h` into seconds.
+pub fn parse_duration_secs(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let (number, unit) = match raw.char_indices().last()? {
+        (i, 's') => (&raw[..i], 1),
+        (i, 'm') => (&raw[..i], 60),
+        (i, 'h') => (&raw[..i], 60 * 60),
+        _ => (raw, 1),
+    };
+    number.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+/// Seconds since this repository last fetched, from `FETCH_HEAD`'s mtime.
+pub fn secs_since_last_fetch(dir: &Path) -> Option<u64> {
+    let path = git_output_in(dir, &["rev-parse", "--git-path", "FETCH_HEAD"]).ok()?;
+    let modified = std::fs::metadata(dir.join(path)).ok()?.modified().ok()?;
+    SystemTime::now()
+        .duration_since(modified)
+        .ok()
+        .map(|age| age.as_secs())
+}
+
+/// Seconds since each local branch ref last moved (read directly from reflogs).
+pub fn ref_ages_secs(git_dir: &Path) -> HashMap<String, u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut out = HashMap::new();
+    walk_reflogs(&git_dir.join("logs/refs/heads"), "", now, &mut out);
+    out
+}
+
+fn walk_reflogs(dir: &Path, prefix: &str, now: u64, out: &mut HashMap<String, u64>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            let next = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            walk_reflogs(&path, &next, now, out);
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(line) = raw.lines().next_back() else {
+            continue;
+        };
+        let Some(unix) = parse_reflog_line_unix(line) else {
+            continue;
+        };
+        let key = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if let Some(age) = now.checked_sub(unix) {
+            out.insert(key, age);
+        }
+    }
+}
+
+pub fn parse_reflog_line_unix(line: &str) -> Option<u64> {
+    let idx = line.find("> ")?;
+    let rest = line.get(idx + 2..)?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Format an age in seconds compactly (`<1m`, `5m`, `2h`, `9d`).
+pub fn format_age(secs: Option<u64>) -> Option<String> {
+    let secs = secs?;
+    if secs < 60 {
+        Some("<1m".into())
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else if secs < 86400 {
+        Some(format!("{}h", secs / 3600))
+    } else {
+        Some(format!("{}d", secs / 86400))
+    }
+}
+
+/// Match a branch name against a pattern supporting `*` wildcards.
+pub fn wildcard_match(pattern: &str, name: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == name;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = name;
+    if !parts[0].is_empty() {
+        if let Some(stripped) = rest.strip_prefix(parts[0]) {
+            rest = stripped;
+        } else {
+            return false;
+        }
+    }
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        if part.is_empty() {
+            if i == parts.len() - 1 {
+                return true;
+            }
+            continue;
+        }
+        if i == parts.len() - 1 {
+            return rest.ends_with(part);
+        }
+        if let Some(idx) = rest.find(part) {
+            rest = &rest[idx + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Commits reachable from `revs` that no base ref or fetched remote ref can reach.
+pub fn commits_on_no_remote(
+    dir: &Path,
+    exclude_refs: &[String],
+    revs: &[String],
+) -> Option<HashSet<String>> {
+    if revs.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut args = vec!["rev-list"];
+    args.extend(revs.iter().map(String::as_str));
+    args.push("--not");
+    args.extend(exclude_refs.iter().map(String::as_str));
+    args.extend([
+        "--remotes",
+        "--glob=refs/prefetch/*",
+        "--glob=refs/pull/*",
+        "--glob=refs/*/pull/*",
+    ]);
+    Some(
+        git_output_in(dir, &args)
+            .ok()?
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Unique commit SHAs and count of non-merge unique commits for `rev` relative to `exclude_refs`.
+pub fn unique_commits_and_non_merge(
+    dir: &Path,
+    rev: &str,
+    exclude_refs: &[String],
+) -> Option<(Vec<String>, usize)> {
+    let mut args = vec!["log", "--format=%H%x00%P", rev, "--not"];
+    args.extend(exclude_refs.iter().map(String::as_str));
+    let raw = git_output_in(dir, &args).ok()?;
+    let mut shas = Vec::new();
+    let mut non_merge = 0usize;
+    for line in raw.lines().filter(|line| !line.is_empty()) {
+        let Some((sha, parents)) = line.split_once('\0') else {
+            continue;
+        };
+        shas.push(sha.to_string());
+        if parents.split_whitespace().count() <= 1 {
+            non_merge += 1;
+        }
+    }
+    Some((shas, non_merge))
+}
+
+/// True only when working files match `reference`, the index adds no unique
+/// content beyond HEAD or `reference`, and there are no untracked non-artifact
+/// files or dirty submodules.
+pub fn worktree_matches_ref(dir: &Path, reference: &str, waku_artifacts: &[&str]) -> bool {
+    let status = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "--no-renames",
+        ])
+        .current_dir(dir)
+        .output();
+    let Ok(status) = status else {
+        return false;
+    };
+    if !status.status.success() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&status.stdout) else {
+        return false;
+    };
+    let prefixes: Vec<String> = waku_artifacts.iter().map(|e| format!("{e}/")).collect();
+    let is_artifact = |path: &str| {
+        waku_artifacts.contains(&path) || prefixes.iter().any(|p| path.starts_with(p.as_str()))
+    };
+    for entry in text.split_terminator('\0') {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            return false;
+        }
+        let path = &entry[3..];
+        if is_artifact(path) {
+            continue;
+        }
+        if bytes[0] == b'?'
+            || bytes[1] == b'?'
+            || bytes[0].is_ascii_lowercase()
+            || bytes[1].is_ascii_lowercase()
+        {
+            return false;
+        }
+    }
+    let exclusions: Vec<String> = waku_artifacts
+        .iter()
+        .filter(|e| e.split('/').all(|c| !c.is_empty() && c != "." && c != ".."))
+        .map(|e| format!(":(top,literal,exclude){e}"))
+        .collect();
+    let diff_matches = |target: &str, cached: bool| {
+        let mut diff = Command::new("git");
+        diff.args([
+            "--no-optional-locks",
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        ]);
+        if cached {
+            diff.arg("--cached");
+        }
+        diff.arg(target).arg("--");
+        for excl in &exclusions {
+            diff.arg(excl);
+        }
+        diff.current_dir(dir).status().is_ok_and(|s| s.success())
+    };
+    diff_matches(reference, false) && (diff_matches(reference, true) || diff_matches("HEAD", true))
 }
 
 #[cfg(test)]
