@@ -670,6 +670,29 @@ mod pty {
         assert!(path.join(format!("{branch}.txt")).exists());
     }
 
+    #[test]
+    fn selector_search_toggles_filtered_item_and_g_jumps_to_run() {
+        let (_tmp, repo) = setup_repo();
+        let alpha = merged_worktree(&repo, "alpha-feat");
+        let beta = merged_worktree(&repo, "beta-feat");
+
+        // `/` search "alpha", Enter to finish search, Space to uncheck alpha-feat,
+        // `G` to jump to run row, Enter to confirm deletion (beta-feat stays selected).
+        let (status, _stdout, stderr) =
+            drive(&repo, &["clean", "--no-fetch"], 100, Some(b"/alpha\r G\r"));
+        assert!(status.success(), "{}", text(&stderr));
+        assert!(
+            alpha.exists(),
+            "alpha-feat was unchecked via search and should be kept"
+        );
+        assert!(branch_exists(&repo, "alpha-feat"));
+        assert!(
+            !beta.exists(),
+            "beta-feat stayed checked while hidden by search and should be removed"
+        );
+        assert!(!branch_exists(&repo, "beta-feat"));
+    }
+
     fn last_pos(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         haystack
             .windows(needle.len())

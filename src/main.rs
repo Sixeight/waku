@@ -72,9 +72,19 @@ fn main() {
         }
         Some(Command::Clean {
             dry_run,
+            json,
             yes,
             force,
-        }) => cmd::clean::run(dry_run, yes, force),
+            no_fetch,
+            show_kept,
+        }) => cmd::clean::run_with_options(cmd::clean::CleanOptions {
+            dry_run,
+            json,
+            yes,
+            force,
+            fetch: !no_fetch,
+            show_kept,
+        }),
         Some(Command::Config {
             global,
             add,
@@ -90,6 +100,7 @@ fn main() {
         Some(Command::BackgroundHooks { worktree, hooks }) => {
             cmd::create::background_hooks(&worktree, &hooks)
         }
+        Some(Command::DrainTrash) => git_waku::trash::drain(),
         None => cmd::passthrough(&cli.args),
     };
 

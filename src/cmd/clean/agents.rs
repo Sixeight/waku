@@ -28,12 +28,34 @@ impl ActiveAgents {
             .any(|cwd| cwd.starts_with(&worktree))
     }
 
+    /// Protect a branch whose name matches an active worktree directory even if
+    /// that worktree has switched to another branch.
+    pub(super) fn uses_branch(&self, branch: &str, worktrees: &[&str]) -> bool {
+        worktrees.iter().any(|path| {
+            Path::new(path)
+                .file_name()
+                .is_some_and(|name| name == branch)
+                && self.uses(Path::new(path))
+        })
+    }
+
     pub(super) fn ensure_unused(&self, worktree: &Path) -> Result<()> {
         anyhow::ensure!(
             !self.uses(worktree),
             "refusing to delete {}: active AI agent session",
             worktree.display()
         );
+        Ok(())
+    }
+
+    pub(super) fn ensure_branch_unused(&self, branch: &str, worktrees: &[&str]) -> Result<()> {
+        for path in worktrees.iter().filter(|path| {
+            Path::new(path)
+                .file_name()
+                .is_some_and(|name| name == branch)
+        }) {
+            self.ensure_unused(Path::new(path))?;
+        }
         Ok(())
     }
 }

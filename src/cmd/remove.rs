@@ -13,6 +13,8 @@ use crate::{config::Config, git, worktree};
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn run(query: &str, force: bool, keep_branch: bool) -> Result<()> {
+    crate::trash::resume();
+
     let root = worktree::repo_root()?;
     let waku_config = Config::load(&root)?;
     let (path, branch) = worktree::resolve_with_branch(&root, query, &waku_config)?;
@@ -30,18 +32,33 @@ pub fn run(query: &str, force: bool, keep_branch: bool) -> Result<()> {
         );
     }
 
+    let branch_sha = branch.as_deref().and_then(|b| {
+        git::git_output_in(
+            &root,
+            &["rev-parse", "--verify", &format!("refs/heads/{b}")],
+        )
+        .ok()
+    });
     let display = branch.as_deref().unwrap_or(query);
+    let base = worktree::worktrees_base_with_config(&root, &waku_config)?;
+    let trash_parent = preferred_trash_parent(&path, &base);
 
     // Always pass --force to git because waku artifacts (symlinks, copies)
     // make the tree appear dirty. Real dirty check is done above.
     let sp = spinner("Removing worktree".into());
-    let staged = remove_worktree_staged(&root, &path)?;
+    let outcome = remove_worktree_staged(&root, &path, trash_parent.as_deref())?;
     sp.finish_and_clear();
-    eprintln!("  {} Removed worktree", console::style("✔").green(),);
+    eprintln!("  {} Removed worktree", console::style("✔").green());
 
-    // Overlap parallel deletion of staged worktree contents with branch deletion.
+    let trashed = matches!(outcome, StagedOutcome::QueuedForTrash);
+    let fallback_dir = match outcome {
+        StagedOutcome::FallbackDir(dir) => Some(dir),
+        StagedOutcome::RemovedDirectly | StagedOutcome::QueuedForTrash => None,
+    };
+
+    // Overlap fallback deletion (when trash queue is unavailable) with branch deletion.
     let branch_outcome = std::thread::scope(|scope| {
-        let delete_handle = staged
+        let delete_handle = fallback_dir
             .as_deref()
             .map(|dir| scope.spawn(move || remove_dir_all_parallel(dir)));
         let branch_res = if !keep_branch {
@@ -61,13 +78,21 @@ pub fn run(query: &str, force: bool, keep_branch: bool) -> Result<()> {
         branch_res
     });
 
+    if trashed {
+        crate::trash::resume();
+    }
+
     if let Some((branch, result)) = branch_outcome {
         match result {
             Ok(_) => {
+                let sha_suffix = branch_sha
+                    .as_deref()
+                    .and_then(short_sha)
+                    .map(|sha| format!(" ({sha})"))
+                    .unwrap_or_default();
                 eprintln!(
-                    "  {} Deleted branch {}",
+                    "  {} Deleted branch {branch}{sha_suffix}",
                     console::style("✔").green(),
-                    branch,
                 );
             }
             Err(e) => {
@@ -77,7 +102,6 @@ pub fn run(query: &str, force: bool, keep_branch: bool) -> Result<()> {
     }
 
     // Clean up empty directories
-    let base = worktree::worktrees_base_with_config(&root, &waku_config)?;
     if base.exists() {
         cleanup_empty_dirs(&base)?;
     }
@@ -87,8 +111,41 @@ pub fn run(query: &str, force: bool, keep_branch: bool) -> Result<()> {
         console::style("✔").green().bold(),
         console::style(display).bold(),
     );
+    if trashed {
+        eprintln!(
+            "  {}",
+            console::style("files of 1 worktree are being deleted in the background").dim()
+        );
+    }
 
     Ok(())
+}
+
+pub(crate) fn short_sha(sha: &str) -> Option<&str> {
+    (sha.len() >= 7).then(|| &sha[..7])
+}
+
+/// Prefer placing `.waku-trash-*` next to `base` when `wt_path` lives directly
+/// inside `base`, so `base` becomes empty immediately and can be removed cleanly.
+pub(crate) fn preferred_trash_parent(wt_path: &Path, base: &Path) -> Option<PathBuf> {
+    let wt_parent = wt_path.parent()?;
+    let same_base = wt_parent == base
+        || wt_parent
+            .canonicalize()
+            .ok()
+            .zip(base.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+    if same_base {
+        base.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+pub(crate) enum StagedOutcome {
+    RemovedDirectly,
+    QueuedForTrash,
+    FallbackDir(PathBuf),
 }
 
 struct StagedContents {
@@ -108,21 +165,36 @@ impl StagedContents {
 
 /// Remove a worktree via `git worktree remove --force`. For non-trivial trees
 /// without submodules, non-`.git` entries are atomically moved into a sibling
-/// staging directory first so Git finishes immediately and callers can delete
-/// the staged files in parallel. If `git worktree remove` fails, all staged
-/// entries are rolled back intact.
-pub(crate) fn remove_worktree_staged(root: &Path, wt_path: &Path) -> Result<Option<PathBuf>> {
+/// `.waku-trash-*` staging directory first so Git finishes immediately and the
+/// files are deleted asynchronously by the detached trash worker. If
+/// `git worktree remove` fails, all staged entries are rolled back intact.
+pub(crate) fn remove_worktree_staged(
+    root: &Path,
+    wt_path: &Path,
+    trash_parent: Option<&Path>,
+) -> Result<StagedOutcome> {
     let path_str = wt_path.to_string_lossy();
     // Preserve Git's submodule refusal semantics when `.gitmodules` is present.
     if wt_path.join(".gitmodules").exists() {
         git::git_in(root, &["worktree", "remove", "--force", &path_str])?;
-        return Ok(None);
+        return Ok(StagedOutcome::RemovedDirectly);
     }
 
-    let staged = stage_worktree_contents(wt_path);
+    let staged = stage_worktree_contents(wt_path, trash_parent);
+    let job = staged
+        .as_ref()
+        .and_then(|s| crate::trash::Job::prepare(&s.dir, None).ok());
     match git::git_in(root, &["worktree", "remove", "--force", &path_str]) {
-        Ok(()) => Ok(staged.map(|s| s.dir)),
+        Ok(()) => match (staged, job) {
+            (Some(s), Some(job)) => match job.commit() {
+                Ok(()) => Ok(StagedOutcome::QueuedForTrash),
+                Err(_) => Ok(StagedOutcome::FallbackDir(s.dir)),
+            },
+            (Some(s), None) => Ok(StagedOutcome::FallbackDir(s.dir)),
+            (None, _) => Ok(StagedOutcome::RemovedDirectly),
+        },
         Err(err) => {
+            drop(job);
             if let Some(staged) = staged {
                 staged.rollback(wt_path);
             }
@@ -131,8 +203,8 @@ pub(crate) fn remove_worktree_staged(root: &Path, wt_path: &Path) -> Result<Opti
     }
 }
 
-fn stage_worktree_contents(wt_path: &Path) -> Option<StagedContents> {
-    let parent = wt_path.parent()?;
+fn stage_worktree_contents(wt_path: &Path, trash_parent: Option<&Path>) -> Option<StagedContents> {
+    let wt_parent = wt_path.parent()?;
     let mut entries = Vec::new();
     let mut has_subdir = false;
     for entry in fs::read_dir(wt_path).ok()? {
@@ -150,24 +222,49 @@ fn stage_worktree_contents(wt_path: &Path) -> Option<StagedContents> {
         return None;
     }
 
-    let dir = create_staging_dir(parent)?;
-    let mut moved = Vec::with_capacity(entries.len());
-    for name in entries {
-        if fs::rename(wt_path.join(&name), dir.join(&name)).is_err() {
-            let staged = StagedContents { dir, moved };
-            staged.rollback(wt_path);
-            return None;
+    let wt_name = wt_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("worktree");
+    let mut parents = Vec::with_capacity(2);
+    if let Some(preferred) = trash_parent {
+        if preferred != wt_parent {
+            parents.push(preferred);
         }
-        moved.push(name);
     }
-    Some(StagedContents { dir, moved })
+    parents.push(wt_parent);
+
+    'parents: for parent in parents {
+        let Ok(parent_abs) = fs::canonicalize(parent) else {
+            continue;
+        };
+        let Some(dir) = create_staging_dir(&parent_abs, wt_name) else {
+            continue;
+        };
+        let mut moved = Vec::with_capacity(entries.len());
+        for name in &entries {
+            if fs::rename(wt_path.join(name), dir.join(name)).is_err() {
+                let staged = StagedContents { dir, moved };
+                staged.rollback(wt_path);
+                continue 'parents;
+            }
+            moved.push(name.clone());
+        }
+        return Some(StagedContents { dir, moved });
+    }
+    None
 }
 
-fn create_staging_dir(parent: &Path) -> Option<PathBuf> {
+fn create_staging_dir(parent: &Path, wt_name: &str) -> Option<PathBuf> {
     let pid = std::process::id();
+    let sanitized: String = wt_name
+        .chars()
+        .map(|c| if c == '/' || c == '\0' { '-' } else { c })
+        .take(40)
+        .collect();
     for _ in 0..32 {
         let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".waku-removing-{pid}-{seq}"));
+        let candidate = parent.join(format!("{}{pid}-{seq}-{sanitized}", crate::trash::PREFIX));
         match fs::create_dir(&candidate) {
             Ok(()) => return Some(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -359,20 +456,20 @@ mod tests {
         fs::write(wt.join("top.txt"), "top").unwrap();
         git::git_in(&root, &["worktree", "lock", wt.to_str().unwrap()]).unwrap();
 
-        assert!(remove_worktree_staged(&root, &wt).is_err());
+        assert!(remove_worktree_staged(&root, &wt, None).is_err());
         assert_eq!(
             fs::read_to_string(wt.join("node_modules/pkg/index.js")).unwrap(),
             "keep me"
         );
         assert_eq!(fs::read_to_string(wt.join("top.txt")).unwrap(), "top");
-        // No leftover `.waku-removing-*` directory in parent.
+        // No leftover `.waku-trash-*` directory in parent.
         let leftovers: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
             .flatten()
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with(".waku-removing-")
+                    .starts_with(crate::trash::PREFIX)
             })
             .collect();
         assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");

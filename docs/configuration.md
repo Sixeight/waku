@@ -90,6 +90,20 @@ git waku create my-feature -a="codex --model gpt-5"
 git waku open -a my-feature
 ```
 
+## Cleaning up worktrees
+
+| Key | Effect |
+| --- | --- |
+| `waku.clean.keep` | Wildcard pattern (`*`) of branch names to protect from `clean`. Takes multiple values with `--add` |
+| `waku.clean.staleDays` | Days of reflog inactivity before an unmerged worktree becomes a `stale` candidate (default: `7`, `0` disables) |
+| `waku.clean.fetchMaxAge` | Reuse a recent `FETCH_HEAD` instead of running `git fetch --prune` (e.g. `5m`, `60s`, `1h`; disabled by default) |
+
+```sh
+git waku config --add waku.clean.keep 'release-*'
+git waku config waku.clean.staleDays 14
+git waku config waku.clean.fetchMaxAge 5m
+```
+
 ## Post-create hooks
 
 `waku.hook.postCreate` holds shell commands to run after `create`. Add one value

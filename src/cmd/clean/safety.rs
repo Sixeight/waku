@@ -1,7 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
+use super::super::remove::StagedOutcome;
 use crate::config::Config;
 use crate::git::{self, WorktreeDetails};
 
@@ -10,7 +11,9 @@ pub(super) fn remove_worktree_staged(
     expected: &WorktreeDetails,
     config: &Config,
     allow_dirty: bool,
-) -> Result<Option<PathBuf>> {
+    matches_default_ref: Option<&str>,
+    trash_parent: Option<&Path>,
+) -> Result<StagedOutcome> {
     let Some(expected_head) = expected.head.as_deref() else {
         bail!("worktree HEAD or branch changed since listing; run clean again");
     };
@@ -32,9 +35,22 @@ pub(super) fn remove_worktree_staged(
         }
     }
     if !allow_dirty && super::super::remove::is_worktree_dirty(wt_path, config) {
-        bail!("worktree became dirty since listing; run clean again to review the changes");
+        if let Some(default_ref) = matches_default_ref {
+            let artifacts: Vec<&str> = config
+                .values("waku.link.include")
+                .into_iter()
+                .chain(config.values("waku.copy.include"))
+                .collect();
+            if !git::worktree_matches_ref(wt_path, default_ref, &artifacts) {
+                bail!(
+                    "worktree uncommitted changes no longer match {default_ref}; run clean again"
+                );
+            }
+        } else {
+            bail!("worktree became dirty since listing; run clean again to review the changes");
+        }
     }
-    super::super::remove::remove_worktree_staged(root, wt_path)
+    super::super::remove::remove_worktree_staged(root, wt_path, trash_parent)
 }
 
 #[cfg(test)]
@@ -44,8 +60,14 @@ fn remove_worktree(
     config: &Config,
     allow_dirty: bool,
 ) -> Result<()> {
-    if let Some(staged) = remove_worktree_staged(root, expected, config, allow_dirty)? {
-        super::super::remove::remove_dir_all_parallel(&staged);
+    match remove_worktree_staged(root, expected, config, allow_dirty, None, None)? {
+        StagedOutcome::RemovedDirectly => {}
+        StagedOutcome::QueuedForTrash => {
+            crate::trash::drain()?;
+        }
+        StagedOutcome::FallbackDir(staged) => {
+            super::super::remove::remove_dir_all_parallel(&staged);
+        }
     }
     Ok(())
 }
